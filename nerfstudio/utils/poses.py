@@ -317,11 +317,13 @@ def vectorized_interpolate(poses, pose_times, query_times, atol=0.0):
     # Rotation: SLERP
     q0 = rotmat_to_unitquat(R0).float()                 # [B,4]
     q1 = rotmat_to_unitquat(R1).float()                 # [B,4]
-    q  = unitquat_slerp_fast(q0, q1, alpha_f)           # [B,4]
+    interp_fn = unitquat_slerp if (alpha_f < 0).any() or (alpha_f > 1).any() else unitquat_slerp_fast
+    q  = interp_fn(q0, q1, alpha_f)                     # [B,4]
     R  = unitquat_to_rotmat(q).to(dtype)                # [B,3,3]
 
-    # Translation: linear (also fp32 for stability)
-    t = (t0p.float() + alpha_f.unsqueeze(-1) * (t1p.float() - t0p.float())).to(dtype)  # [B,3]
+    # Translation: linear in the input dtype.
+    alpha_t = alpha.to(dtype).unsqueeze(-1)
+    t = t0p + alpha_t * (t1p - t0p)
 
     out = torch.zeros(B, 3, 4, dtype=dtype, device=device)
     out[..., :3, :3] = R
