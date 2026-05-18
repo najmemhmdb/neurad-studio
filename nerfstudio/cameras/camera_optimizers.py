@@ -609,7 +609,7 @@ class CameraLidarTemporalOptimizer(CameraOptimizer):
                             axes[row, col].axis('off')  # hide if no data
 
                 plt.tight_layout()
-                plt.savefig(f"calib_results/save/adjustments/adjustments_{self.step_counter}_new.png", dpi=200)
+                plt.savefig(f"calib_results/adjustments/adjustments_{self.step_counter}.png", dpi=200)
                 plt.close(fig)
 
                 

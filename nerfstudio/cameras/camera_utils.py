@@ -1172,14 +1172,12 @@ def yaw_rotation_function(yaw_rad: float) -> Tensor:
     ], dtype=torch.float32)
 
     l2cam = torch.tensor([
-        [-1, 0, 0],
-        [0, 0, -1],
-        [0, -1, 0]
+        [-0.99945556,  0.02713142,  0.01877402],
+        [-0.01842901,  0.01291106, -0.99974681],
+        [-0.02736694, -0.99954849, -0.01240403],
     ], dtype=torch.float32)
 
     return l2cam @ yaw_rotation
-
-
 
 
 def rotation_matrix_difference_angle_trace(R1, R2):
@@ -1191,7 +1189,6 @@ def rotation_matrix_difference_angle_trace(R1, R2):
     R_diff = R2 @ R1.transpose(-2, -1)
     return rotation_angle_diff(R_diff)
     
-
 
 def rotation_angle_diff(R_diff):
     # Trace method: θ = arccos((trace(R) - 1) / 2)
