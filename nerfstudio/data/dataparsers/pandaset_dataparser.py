@@ -19,14 +19,14 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Literal, Tuple, Type
-
+from nerfstudio.cameras.camera_utils import yaw_rotation_function
 import numpy as np
 import pandas as pd
 import pyquaternion
 import torch
 import yaml
 from pandaset import DataSet
-
+import math
 from nerfstudio.cameras.cameras import Cameras, CameraType
 from nerfstudio.cameras.lidars import Lidars, LidarType
 from nerfstudio.data.dataparsers.ad_dataparser import (
@@ -156,11 +156,45 @@ class PandaSet(ADDataParser):
     def _get_lane_shift_sign(self, sequence: str) -> Literal[-1, 1]:
         return LANE_SHIFT_SIGN.get(sequence, 1)
 
+    def _add_noise(self, l2w: np.ndarray, extrinsic_l2cam: np.ndarray, angle: int) -> np.ndarray:
+        """Add noise to the poses."""
+        yaw_new_R = yaw_rotation_function(math.radians(angle))
+        extrinsic_l2cam[:3, :3] = yaw_new_R.cpu().numpy()
+        extrinsic_cam2l = np.linalg.inv(extrinsic_l2cam)
+        extrinsic_cam2l[:3, 3] = 0
+        new_cam2w = l2w @ extrinsic_cam2l
+        return new_cam2w
+
+    def _preload_lidars(self):
+        poses = []
+        times = []
+        for i in range(PANDASET_SEQ_LEN):
+            front_cam = self.sequence.camera["front_camera"]
+            front_cam2w = _pandaset_pose_to_matrix(front_cam.poses[i])
+            front_cam_extrinsics = self.extrinsics["front_camera"]
+            front_cam_extrinsics["position"] = front_cam_extrinsics["extrinsic"]["transform"]["translation"]
+            front_cam_extrinsics["heading"] = front_cam_extrinsics["extrinsic"]["transform"]["rotation"]
+            l2front_cam = _pandaset_pose_to_matrix(front_cam_extrinsics)
+            l2w = torch.from_numpy(front_cam2w @ l2front_cam)
+            time = front_cam.timestamps[i]
+            poses.append(l2w)
+            times.append(time)
+        poses = torch.stack(poses)
+        times = torch.tensor(times, dtype=torch.float64) 
+        return poses, times
+
     def _get_cameras(self) -> Tuple[Cameras, List[Path]]:
         """Returns camera info and image filenames."""
         if "all" in self.config.cameras:
             self.config.cameras = AVAILABLE_CAMERAS
         cameras = [cam + "_camera" for cam in self.config.cameras]
+        angles = {"front_camera": 0, 
+                  "front_left_camera": -45, 
+                  "front_right_camera": 45, 
+                  "back_camera": 180, 
+                  "left_camera": -90, 
+                  "right_camera": 90}
+
         # get image filenames and camera data
         image_filenames = []
         times = []
@@ -168,9 +202,15 @@ class PandaSet(ADDataParser):
         poses = []
         idxs = []
         heights = []
+        l2ws, _ = self._preload_lidars()
         for i in range(PANDASET_SEQ_LEN):
             for camera in cameras:
                 curr_cam = self.sequence.camera[camera]
+                extrinsic_l2cam = self.extrinsics[camera]
+                extrinsic_l2cam["position"] = extrinsic_l2cam["extrinsic"]["transform"]["translation"]
+                extrinsic_l2cam["heading"] = extrinsic_l2cam["extrinsic"]["transform"]["rotation"]
+                l2cam = _pandaset_pose_to_matrix(extrinsic_l2cam) 
+                pose = self._add_noise(l2ws[i], l2cam, angles[camera])
                 file_path = curr_cam._data_structure[i]
                 pose = _pandaset_pose_to_matrix(curr_cam.poses[i])
                 pose[:3, :3] = pose[:3, :3] @ OPENCV_TO_NERFSTUDIO
