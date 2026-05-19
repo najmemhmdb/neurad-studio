@@ -394,7 +394,7 @@ method_configs["splatad"] = TrainerConfig(
 
 method_configs["neurad"] = TrainerConfig(
     method_name="neurad",
-    steps_per_eval_batch=500,
+    steps_per_eval_batch=100,
     steps_per_eval_all_images=5000,
     steps_per_save=2000,
     max_num_iterations=20001,
