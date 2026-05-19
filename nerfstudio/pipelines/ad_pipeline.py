@@ -46,7 +46,7 @@ class ADPipelineConfig(VanillaPipelineConfig):
     """specifies the model config"""
     calc_fid_steps: Tuple[int, ...] = (20000,)  # NOTE: must also be an eval step for this to work
     """Whether to calculate FID for lane shifted images."""
-    ray_patch_size: Tuple[int, int] = (32, 32)
+    ray_patch_size: Tuple[int, int] = (128, 128) #(32, 32)
     """Size of the ray patches to sample from the image during training (for camera rays only)."""
 
     def __post_init__(self) -> None:
@@ -97,7 +97,7 @@ class ADPipeline(VanillaPipeline):
 
         loss_dict = self.model.get_loss_dict(model_outputs, batch, metrics_dict)
 
-        return model_outputs, loss_dict, metrics_dict
+        return model_outputs, loss_dict, metrics_dict, self.model.camera_optimizer.extrinsics_trans.clone(), self.model.camera_optimizer.ext_init.clone()[:,:3]
 
     @profiler.time_function
     def get_eval_loss_dict(self, step: int):
