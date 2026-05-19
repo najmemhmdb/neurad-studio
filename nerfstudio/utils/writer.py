@@ -34,7 +34,7 @@ from nerfstudio.configs import base_config as cfg
 from nerfstudio.utils.decorators import check_main_thread, decorate_all
 from nerfstudio.utils.printing import human_format
 from nerfstudio.utils.rich_utils import CONSOLE
-
+import numpy as np
 
 def to8b(x):
     """Converts a torch tensor to 8 bit"""
@@ -95,6 +95,27 @@ def put_scalar(name: str, scalar: Any, step: int):
         name = name.value
 
     EVENT_STORAGE.append({"name": name, "write_type": EventType.SCALAR, "event": scalar, "step": step})
+
+
+@check_main_thread
+def record_xyz(name: str, xyz: Union[Tensor, List[float], tuple], step: int, maxlen: int = 20000) -> None:
+    """Record xyz history into GLOBAL_BUFFER so we can plot trajectories later."""
+    if isinstance(name, EventName):
+        name = name.value
+
+    if isinstance(xyz, torch.Tensor):
+        vals = xyz.detach().flatten().to("cpu").tolist()
+    else:
+        vals = list(xyz)
+
+    if len(vals) != 3:
+        raise ValueError(f"record_xyz expected 3 values, got {len(vals)} for '{name}'")
+
+    traj = GLOBAL_BUFFER.setdefault("traj", {})
+    buf = traj.setdefault(name, [])
+    buf.append((int(step), (float(vals[0]), float(vals[1]), float(vals[2]))))
+    if len(buf) > maxlen:
+        del buf[: len(buf) - maxlen]
 
 
 @check_main_thread
