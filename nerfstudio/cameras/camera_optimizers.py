@@ -565,7 +565,7 @@ class CameraLidarTemporalOptimizer(CameraOptimizer):
             adjustment = sensor2w @ torch.inverse(init_4x4) # (B,3,4)
 
             output_mats[mask_ext] = adjustment[:, :3, :4].to(output_mats.device)
-            self.adjustment = adjustment[:, :3, :4]
+            # self.adjustment = adjustment[:, :3, :4]
 
             # visualization and debug information
             with torch.no_grad():
@@ -686,8 +686,15 @@ class CameraLidarTemporalOptimizer(CameraOptimizer):
     def get_metrics_dict(self, metrics_dict: dict) -> None:
         """Get camera optimizer metrics"""
         if self.config.mode != "off":
-            metrics_dict["camera_opt_translation"] = self.adjustment[:, :3, 3].norm(dim=-1).mean()
-            metrics_dict["camera_opt_rotation"] = rotation_angle_diff(self.adjustment[:, :3, :3]).norm(dim=-1).mean()
+            try: 
+                metrics_dict["camera_front_opt_rotation"] = self.errors[0]['error_angle'][-1][-1]
+                metrics_dict["camera_frontleft_opt_rotation"] = self.errors[1]['error_angle'][-1][-1]
+                metrics_dict["camera_frontright_opt_rotation"] = self.errors[2]['error_angle'][-1][-1]
+                metrics_dict["camera_back_opt_rotation"] = self.errors[3]['error_angle'][-1][-1]
+                metrics_dict["camera_left_opt_rotation"] = self.errors[4]['error_angle'][-1][-1]
+                metrics_dict["camera_right_opt_rotation"] = self.errors[5]['error_angle'][-1][-1]
+            except:
+                pass
             # metrics_dict["camera_opt_offset"] = self.offsets.norm()
 
     def get_param_groups(self, param_groups: dict) -> None:
