@@ -53,7 +53,7 @@ from nerfstudio.model_components.losses import (
 from nerfstudio.model_components.ray_samplers import PowerSampler, ProposalNetworkSampler
 from nerfstudio.model_components.renderers import AccumulationRenderer, DepthRenderer, FeatureRenderer, NormalsRenderer
 from nerfstudio.models.ad_model import ADModel, ADModelConfig
-from nerfstudio.utils import colormaps
+from nerfstudio.utils import colormaps, writer
 from nerfstudio.utils.external import TCNN_EXISTS
 from nerfstudio.utils.math import chamfer_distance
 from nerfstudio.utils.printing import print_tcnn_speed_warning
@@ -152,6 +152,12 @@ class NeuRADModelConfig(ADModelConfig):
     """Whether to normalize depth by dividing by accumulation."""
     verbose: bool = False
     """Whether to log additional images and out the model configuration."""
+
+    barf_c2f: Optional[Tuple[float, float]] = (0.0, 0.6)
+    """Coarse-to-fine hash-grid annealing: (start, end) as fractions of barf_c2f_max_steps.
+    E.g. (0.0, 0.6) suppresses high-res levels for the first 60% of training."""
+    barf_c2f_max_steps: int = 20001
+    """Total training steps used to normalise progress for barf_c2f. Match max_num_iterations."""
 
     @property
     def num_proposal_rounds(self):
@@ -270,6 +276,68 @@ class NeuRADModel(ADModel):
         self.rmse = lambda pred, gt: torch.sqrt(torch.mean((pred - gt) ** 2))
         self.chamfer_distance = lambda pred, gt: chamfer_distance(pred, gt, 1_000, True)
 
+        if self.config.barf_c2f is not None:
+            self._setup_c2f_hook()
+
+    # Level boundaries in the flat TCNN params tensor of the main static grid.
+    # Empirically derived for: 8 levels, base_res=32, max_res=8192, log2=22, dim=4.
+    # Re-run the empirical check in encodings.py if you change StaticSettings.
+    _STATIC_LEVEL_STARTS = [
+        0, 131_072, 1_562_720, 17_042_304, 33_819_520,
+        50_596_736, 67_373_952, 84_151_168, 100_928_384,
+    ]
+
+    def _setup_c2f_hook(self) -> None:
+        L = self.field.config.grid.static.num_levels
+        self._c2f_weights = torch.ones(L)
+        self._params_snapshot: Optional[torch.Tensor] = None
+
+        tcnn_enc = self.field.hashgrid.static_grid.tcnn_encoding
+        if tcnn_enc is not None:
+            assert len(self._STATIC_LEVEL_STARTS) == L + 1, (
+                "Level boundary table doesn't match num_levels. "
+                "Re-run the empirical boundary check and update _STATIC_LEVEL_STARTS."
+            )
+            assert self._STATIC_LEVEL_STARTS[-1] == tcnn_enc.params.numel(), (
+                "Level boundary table total doesn't match params size. "
+                "Re-run the empirical boundary check and update _STATIC_LEVEL_STARTS."
+            )
+            self._c2f_level_starts = self._STATIC_LEVEL_STARTS
+        else:
+            self._c2f_level_starts = None  # LR scaling not supported for torch backend
+
+    def _save_c2f_params(self, step: int) -> None:
+        """Save static grid params before optimizer.step() so we can scale the delta after."""
+        if self._c2f_level_starts is None or (self._c2f_weights >= 1.0).all():
+            self._params_snapshot = None
+            return
+        self._params_snapshot = self.field.hashgrid.static_grid.tcnn_encoding.params.data.clone()
+
+    def _apply_c2f_lr_scaling(self, step: int) -> None:
+        """Scale per-level parameter delta — exact LR scaling, independent of Adam's normalisation."""
+        if self._params_snapshot is None:
+            return
+        params = self.field.hashgrid.static_grid.tcnn_encoding.params
+        delta = params.data - self._params_snapshot
+        w = self._c2f_weights.to(params.device)
+        for i in range(len(w)):
+            s, e = self._c2f_level_starts[i], self._c2f_level_starts[i + 1]
+            delta[s:e] *= w[i]
+        params.data = self._params_snapshot + delta
+        self._params_snapshot = None
+
+    def _log_c2f_grad_norms(self, step: int) -> None:
+        """Log per-level gradient norms of the static hash grid to TensorBoard."""
+        if self._c2f_level_starts is None:
+            return
+        grad = self.field.hashgrid.static_grid.tcnn_encoding.params.grad
+        if grad is None:
+            return
+        for i, w_i in enumerate(self._c2f_weights.tolist()):
+            s, e = self._c2f_level_starts[i], self._c2f_level_starts[i + 1]
+            norm = grad[s:e].float().norm().item()
+            writer.put_scalar(name=f"c2f/grad_norm_level_{i}", scalar=norm, step=step)
+
     @property
     def fields(self) -> list[Union[NeuRADField, NeuRADProposalField]]:
         """Convenience accessor for all fields."""
@@ -297,6 +365,45 @@ class NeuRADModel(ADModel):
                 func=self.sampler.step_cb,
             )
         )
+        if self.config.barf_c2f is not None:
+            c2f_start, c2f_end = self.config.barf_c2f
+            L = self.field.config.grid.static.num_levels
+            max_steps = self.config.barf_c2f_max_steps
+
+            def update_c2f_weights(step: int) -> None:
+                progress = step / max_steps
+                t = float(((progress - c2f_start) / (c2f_end - c2f_start)))
+                t = max(0.0, min(1.0, t))
+                # alpha=1 → level 0 starts fully active; alpha=L → all levels fully active
+                alpha = 1.0 + t * (L - 1)
+                k = torch.arange(L, dtype=torch.float32)
+                weights = (1 - (alpha - k).clamp_(0, 1).mul_(math.pi).cos_()) / 2
+                self._c2f_weights = weights
+                # Mask features in forward pass: zero contribution of inactive levels
+                # so their random-init values don't corrupt camera pose gradients.
+                # Set to None once fully active (t=1) to skip the branch every forward pass.
+                self.field.hashgrid.c2f_feature_weights = None if t >= 1.0 else weights
+
+            callbacks.append(TrainingCallback(
+                where_to_run=[TrainingCallbackLocation.BEFORE_TRAIN_ITERATION],
+                update_every_num_iters=1,
+                func=update_c2f_weights,
+            ))
+            callbacks.append(TrainingCallback(
+                where_to_run=[TrainingCallbackLocation.BEFORE_TRAIN_ITERATION],
+                update_every_num_iters=1,
+                func=self._save_c2f_params,
+            ))
+            callbacks.append(TrainingCallback(
+                where_to_run=[TrainingCallbackLocation.AFTER_TRAIN_ITERATION],
+                update_every_num_iters=1,
+                func=self._apply_c2f_lr_scaling,
+            ))
+            callbacks.append(TrainingCallback(
+                where_to_run=[TrainingCallbackLocation.AFTER_TRAIN_ITERATION],
+                update_every_num_iters=10,
+                func=self._log_c2f_grad_norms,
+            ))
         return callbacks
 
     def forward(
@@ -526,6 +633,9 @@ class NeuRADModel(ADModel):
         if self.config.field.use_sdf:
             metrics_dict["sdf_to_density"] = float(self.field.sdf_to_density.beta)
         self.camera_optimizer.get_metrics_dict(metrics_dict)
+        if self.config.barf_c2f is not None:
+            for i, w_i in enumerate(self._c2f_weights.tolist()):
+                metrics_dict[f"c2f/lr_weight_level_{i}"] = w_i
         return metrics_dict
 
     def get_loss_dict(self, outputs, batch, metrics_dict=None):
