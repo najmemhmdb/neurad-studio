@@ -434,7 +434,7 @@ method_configs["neurad"] = TrainerConfig(
         },
     },
     viewer=ViewerConfig(num_rays_per_chunk=1 << 15),
-    vis="viewer",
+    vis="viewer+tensorboard",
     logging=LoggingConfig(steps_per_log=100),
 )
 
