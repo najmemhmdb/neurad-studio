@@ -186,6 +186,7 @@ class Optimizers:
                 grad_scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(self.parameters[param_group], max_norm)
             if any(any(p.grad is not None for p in g["params"]) for g in optimizer.param_groups):
+                torch.autograd.set_detect_anomaly(True)
                 grad_scaler.step(optimizer)
 
     def optimizer_step_all(self) -> None:
