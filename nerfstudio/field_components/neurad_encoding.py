@@ -131,6 +131,7 @@ class NeuRADHashEncoding(nn.Module):
         )
 
         self.scene_repr_dim = self.static_grid.get_out_dim()
+        self.c2f_feature_weights: Optional[Tensor] = None
 
     def get_out_dim(self) -> int:
         return self.scene_repr_dim
@@ -265,6 +266,11 @@ class NeuRADHashEncoding(nn.Module):
     def _get_static_features(self, positions: GaussiansStd) -> Tensor:
         features = self.static_grid(positions.mean.view(-1, 3))
         features = self._rescale_grid_features(features, positions, self.static_grid)
+        if self.training and self.c2f_feature_weights is not None:
+            L = self.config.static.num_levels
+            F = self.config.static.hashgrid_dim
+            w = self.c2f_feature_weights.to(features.device)
+            features = (features.view(-1, L, F) * w.view(1, L, 1)).view(-1, L * F)
         return features
 
     def _get_actor_features_fast(self, positions: GaussiansStd, actor_indices: Tensor) -> Tensor:
