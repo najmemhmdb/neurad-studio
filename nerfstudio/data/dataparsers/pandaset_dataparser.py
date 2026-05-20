@@ -212,7 +212,6 @@ class PandaSet(ADDataParser):
                 l2cam = _pandaset_pose_to_matrix(extrinsic_l2cam) 
                 pose = self._add_noise(l2ws[i], l2cam, angles[camera])
                 file_path = curr_cam._data_structure[i]
-                pose = _pandaset_pose_to_matrix(curr_cam.poses[i])
                 pose[:3, :3] = pose[:3, :3] @ OPENCV_TO_NERFSTUDIO
                 intrinsic_ = curr_cam.intrinsics
                 intrinsic = np.array(
