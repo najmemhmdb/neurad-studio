@@ -613,6 +613,25 @@ class CameraLidarTemporalOptimizer(CameraOptimizer):
                 plt.close(fig)
 
                 
+                # Print and save the last recorded values before clearing the plot history.
+                report_lines = []
+                for camera_idx, errors in self.errors.items():
+                    if not errors['x']:
+                        continue
+                    step, x = errors['x'][-1]
+                    y = errors['y'][-1][1]
+                    z = errors['z'][-1][1]
+                    angle = errors['error_angle'][-1][1]
+                    avg = (x + y + z) / 3.0
+                    report_lines.append(
+                        f"Camera {camera_idx}, step {step}: x={x:.6f}, y={y:.6f}, z={z:.6f}, "
+                        f"angle={angle:.6f} deg, avg={avg:.6f}"
+                    )
+                correction_report = "\n".join(report_lines)
+                print(correction_report)
+                with open("calib_results/final_corrections.txt", "w", encoding="utf-8") as report_file:
+                    report_file.write(correction_report + "\n")
+
                 for k in self.errors.keys():
                     self.errors[k] = {'x': [], 'y': [], 'z': [], 'error_angle': []}
 
@@ -639,7 +658,27 @@ class CameraLidarTemporalOptimizer(CameraOptimizer):
                 correction_matrices = self(raybundle.camera_indices.squeeze())
                 R = correction_matrices[:, :3, :3]
                 t = correction_matrices[:, :3, 3]
-                raybundle.origins = (torch.bmm(R, raybundle.origins[..., None]).squeeze(-1) + t).to(raybundle.origins)
+                original_origins = raybundle.origins
+                corrected_origins = (
+                    torch.bmm(R, original_origins[..., None]).squeeze(-1) + t
+                ).to(original_origins)
+                
+                reference_origins = camera_to_worlds.reshape(-1, 3, 4)[..., 3]
+                # Recover the world-space displacement added during ray generation.
+                rolling_shutter_displacement = (
+                    original_origins[mask_ext] - reference_origins
+                )
+                corrected_reference_origins = (
+                    torch.bmm(
+                        R[mask_ext], reference_origins[..., None]
+                    ).squeeze(-1)
+                    + t[mask_ext]
+                )
+                corrected_origins[mask_ext] = (
+                    corrected_reference_origins + rolling_shutter_displacement
+                ).to(corrected_origins)
+
+                raybundle.origins = corrected_origins
                 raybundle.directions = (
                     torch.bmm(R, raybundle.directions[..., None])
                     .squeeze()
