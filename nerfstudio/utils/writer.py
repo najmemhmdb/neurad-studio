@@ -25,6 +25,7 @@ from pathlib import Path
 from time import time
 from typing import Any, Dict, List, Optional, Union
 
+import numpy as np
 import torch
 from jaxtyping import Float
 from torch import Tensor
@@ -34,7 +35,7 @@ from nerfstudio.configs import base_config as cfg
 from nerfstudio.utils.decorators import check_main_thread, decorate_all
 from nerfstudio.utils.printing import human_format
 from nerfstudio.utils.rich_utils import CONSOLE
-import numpy as np
+
 
 def to8b(x):
     """Converts a torch tensor to 8 bit"""
@@ -116,6 +117,43 @@ def record_xyz(name: str, xyz: Union[Tensor, List[float], tuple], step: int, max
     buf.append((int(step), (float(vals[0]), float(vals[1]), float(vals[2]))))
     if len(buf) > maxlen:
         del buf[: len(buf) - maxlen]
+
+
+@check_main_thread
+def put_xyz_trajectory_plots(name: str, step: int, gt_name: Optional[str] = None) -> None:
+    """Queue XY and XZ translation trajectories as images, with a fixed GT marker.
+
+    History comes from ``record_xyz`` and is restricted to the requested step.
+    """
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    trajectories = GLOBAL_BUFFER.get("traj", {})
+    history = [(s, xyz) for s, xyz in trajectories.get(name, []) if s <= step]
+    if len(history) < 2:
+        return
+
+    points = np.asarray([xyz for _, xyz in history], dtype=np.float32)
+    gt_history = [(s, xyz) for s, xyz in trajectories.get(gt_name, []) if s <= step]
+    gt = np.asarray(gt_history[-1][1], dtype=np.float32) if gt_history else None
+
+    for plane, axis, label in (("traj_xy", 1, "y"), ("traj_xz", 2, "z")):
+        fig = Figure(figsize=(6, 4), dpi=140)
+        canvas = FigureCanvasAgg(fig)
+        ax = fig.subplots()
+        ax.plot(points[:, 0], points[:, axis], linewidth=1.8, label="pred")
+        if gt is not None:
+            ax.scatter(gt[0], gt[axis], marker="x", s=70, linewidths=2.0, label="gt")
+            ax.legend(loc="best")
+        ax.set_xlabel("x")
+        ax.set_ylabel(label)
+        ax.grid(True, alpha=0.25)
+        ax.set_title(f"{name} trajectory: {plane} (data<=step {step})")
+        fig.tight_layout()
+        canvas.draw()
+        rgb = np.asarray(canvas.buffer_rgba())[..., :3].copy()
+        put_image(f"{name}/{plane}", torch.from_numpy(rgb).float() / 255.0, step)
+        fig.clear()
 
 
 @check_main_thread
