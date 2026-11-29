@@ -52,6 +52,7 @@ descriptions = {
     "nerfacto-lidar": "Nerfacto with lidar supervision.",
     "splatfacto": "Gaussian Splatting model for static scenes",
     "neurad": "Continuously improving version of NeuRAD.",
+    "neurad-reset": "NeuRAD calibration with scene and optimizer resets at steps 4000, 8000 and 12000.",
     "neurad-paper": "NeuRAD with settings matching the paper.",
     "splatad": "Gaussian Splatting model for autonomous driving",
 }
@@ -437,6 +438,14 @@ method_configs["neurad"] = TrainerConfig(
     vis="viewer+tensorboard",
     logging=LoggingConfig(steps_per_log=100),
 )
+
+# Najme's snapshot reset behavior, with the requested 4,000-step intervals.
+method_configs["neurad-reset"] = deepcopy(method_configs["neurad"])
+reset_config = method_configs["neurad-reset"]
+reset_config.method_name = "neurad-reset"
+reset_config.reset_at_steps = [6000, 12000]
+reset_config.max_num_iterations = 20000
+reset_config.pipeline.model.camera_optimizer.mode = "SO3xR3"
 
 # With scaled camera optimizer (tuned for nuscenes)
 method_configs["neurad-scaleopt"] = deepcopy(method_configs["neurad"])

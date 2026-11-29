@@ -392,6 +392,9 @@ class CameraLidarTemporalOptimizerConfig(InstantiateConfig):
 
     _target: Type = field(default_factory=lambda: CameraLidarTemporalOptimizer)
 
+    results_dir: str = "calib_results"
+    """Directory for calibration adjustment plots and correction reports."""
+
     mode: Literal["off", "SO3xR3", "SE3"] = "SO3xR3"
     """Pose optimization strategy to use. If enabled, we recommend SO3xR3."""
 
@@ -471,7 +474,7 @@ class CameraLidarTemporalOptimizer(CameraOptimizer):
         self.lidar2w = kwargs["lidar2w"].cuda()
         self.camera_to_worlds = torch.zeros((self.camera_count*self.sequence_length, 12), device=self.device)
         self.lidar_times = kwargs["lidar_times"].cuda()
-        os.makedirs(f"calib_results/adjustments", exist_ok=True)
+        os.makedirs(os.path.join(self.config.results_dir, "adjustments"), exist_ok=True)
         self.errors = { i: {'x': [], 'y': [], 'z': [], 'error_angle': []} for i in range(self.camera_count)}
         # eye = torch.eye(3)[None, :3, :4]
         # constant = torch.zeros_like(eye[..., :, :1])
@@ -609,7 +612,10 @@ class CameraLidarTemporalOptimizer(CameraOptimizer):
                             axes[row, col].axis('off')  # hide if no data
 
                 plt.tight_layout()
-                plt.savefig(f"calib_results/adjustments/adjustments_{self.step_counter}.png", dpi=200)
+                plt.savefig(
+                    os.path.join(self.config.results_dir, "adjustments", f"adjustments_{self.step_counter}.png"),
+                    dpi=200,
+                )
                 plt.close(fig)
 
                 
@@ -629,7 +635,7 @@ class CameraLidarTemporalOptimizer(CameraOptimizer):
                     )
                 correction_report = "\n".join(report_lines)
                 print(correction_report)
-                with open("calib_results/final_corrections.txt", "w", encoding="utf-8") as report_file:
+                with open(os.path.join(self.config.results_dir, "final_corrections.txt"), "w", encoding="utf-8") as report_file:
                     report_file.write(correction_report + "\n")
 
                 for k in self.errors.keys():

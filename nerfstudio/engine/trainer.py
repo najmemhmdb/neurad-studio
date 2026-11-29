@@ -19,8 +19,10 @@ Code to train model.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import functools
+import gc
 import os
 import time
 from collections import defaultdict
@@ -49,9 +51,6 @@ from nerfstudio.utils.rich_utils import CONSOLE
 from nerfstudio.utils.writer import EventName, TimeWriter
 from nerfstudio.viewer.viewer import Viewer as ViewerState
 from nerfstudio.viewer_legacy.server.viewer_state import ViewerLegacyState
-import time
-import copy
-import gc, torch
 
 TRAIN_INTERATION_OUTPUT = Tuple[torch.Tensor, Dict[str, torch.Tensor], Dict[str, torch.Tensor]]
 TORCH_DEVICE = str
@@ -145,6 +144,10 @@ class TrainerConfig(ExperimentConfig):
     """Optionally log gradients during training"""
     gradient_accumulation_steps: Dict[str, int] = field(default_factory=lambda: {})
     """Number of steps to accumulate gradients over. Contains a mapping of {param_group:num}"""
+    reset_at_steps: List[int] = field(default_factory=list)
+    """Global steps to restore the scene and training state, preserving camera calibration. Empty disables resets."""
+    _reset_exclude_key_substrings: List[str] = field(default_factory=lambda: ["camera_optimizer."])
+    """Pipeline state keys containing these substrings survive a reset."""
 
 
 class Trainer:
@@ -200,6 +203,67 @@ class Trainer:
         self.early_stopping_tracker = self.config.early_stopping_tracker.setup()
 
         self.viewer_state = None
+        self._reset_snapshot: Optional[Dict[str, object]] = None
+
+    # Adapted from najmemhmdb/neurad-studio, sensor_calibration/nerfstudio/engine/trainer.py.
+    # Only snapshot resets are ported; its freezing and alternate-training phases are not.
+    def move_to_cpu(self, obj):
+        """Copy snapshot state to CPU without aliasing tensors or mutating live scheduler lists."""
+        if torch.is_tensor(obj):
+            return obj.detach().to(device="cpu", copy=True)
+        if isinstance(obj, dict):
+            return {k: self.move_to_cpu(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [self.move_to_cpu(v) for v in obj]
+        if isinstance(obj, tuple):
+            return tuple(self.move_to_cpu(v) for v in obj)
+        return copy.deepcopy(obj)
+
+    def _capture_reset_snapshot(self) -> Dict[str, object]:
+        """Capture the setup baseline, including any loaded checkpoint, as in the source."""
+        pipeline = self.pipeline.module if hasattr(self.pipeline, "module") else self.pipeline
+        return {
+            "pipeline": self.move_to_cpu(pipeline.state_dict()),
+            "optimizers": {k: self.move_to_cpu(opt.state_dict()) for k, opt in self.optimizers.optimizers.items()},
+            "schedulers": {k: self.move_to_cpu(sch.state_dict()) for k, sch in self.optimizers.schedulers.items()},
+            "scaler": self.move_to_cpu(self.grad_scaler.state_dict()),
+        }
+
+    def _move_optimizer_state_to_device(self, optimizer: torch.optim.Optimizer, device: str) -> None:
+        for state in optimizer.state.values():
+            for key, value in state.items():
+                if torch.is_tensor(value):
+                    state[key] = value.to(device)
+
+    def _reset_model_weights_except(self) -> None:
+        """Restore scene weights and buffers while retaining the current camera parameters."""
+        assert self._reset_snapshot is not None, "Reset snapshot has not been captured"
+        pipeline = self.pipeline.module if hasattr(self.pipeline, "module") else self.pipeline
+        state = pipeline.state_dict()
+        for key, value in self._reset_snapshot["pipeline"].items():
+            if not any(part in key for part in self.config._reset_exclude_key_substrings):
+                state[key] = value
+        pipeline.load_state_dict(state, strict=True)
+
+    def _reset_model_and_optimizers(self) -> None:
+        """Restore Najme's snapshot baseline for scene, all optimizers, schedulers and scaler."""
+        assert self._reset_snapshot is not None, "Reset snapshot has not been captured"
+        del self.optimizers
+        gc.collect()
+        torch.cuda.empty_cache()
+        self._reset_model_weights_except()
+        self.optimizers = self.setup_optimizers()
+        for key, optimizer in self.optimizers.optimizers.items():
+            optimizer.load_state_dict(copy.deepcopy(self._reset_snapshot["optimizers"][key]))
+            self._move_optimizer_state_to_device(optimizer, self.device)
+            optimizer.zero_grad(set_to_none=True)
+        for key, scheduler in self.optimizers.schedulers.items():
+            scheduler.load_state_dict(copy.deepcopy(self._reset_snapshot["schedulers"][key]))
+        self.grad_scaler.load_state_dict(copy.deepcopy(self._reset_snapshot["scaler"]))
+        self.early_stopping_tracker.best = None
+        self.early_stopping_tracker.latest = None
+        self.checkpoint_saving_tracker.best = None
+        self.checkpoint_saving_tracker.latest = None
 
     def setup(self, test_mode: Literal["test", "val", "inference"] = "val") -> None:
         """Setup the Trainer by calling other setup functions.
@@ -217,8 +281,10 @@ class Trainer:
             local_rank=self.local_rank,
             grad_scaler=self.grad_scaler,
         )
-        self._load_checkpoint()  # load checkpoint before setting up optimizers in case parameters are re-registered
         self.optimizers = self.setup_optimizers()
+        self._load_checkpoint()
+        if self.config.reset_at_steps:
+            self._reset_snapshot = self._capture_reset_snapshot()
 
         # set up viewer if enabled
         viewer_log_path = self.base_dir / self.config.viewer.relative_log_filename
@@ -302,6 +368,27 @@ class Trainer:
             for step in range(self._start_step, self._start_step + num_iterations):
                 while self.training_state == "paused":
                     time.sleep(0.01)
+                if step in self.config.reset_at_steps:
+                    with self.train_lock:
+                        CONSOLE.log(f"[yellow]Resetting model+optimizer states at step {step}[/yellow]")
+                        was_training = self.pipeline.training
+                        self.pipeline.eval()
+                        for optimizer in self.optimizers.optimizers.values():
+                            optimizer.zero_grad(set_to_none=True)
+                        gc.collect()
+                        if "cuda" in self.device:
+                            torch.cuda.synchronize()
+                            torch.cuda.empty_cache()
+                        self._reset_model_and_optimizers()
+                        gc.collect()
+                        if "cuda" in self.device:
+                            torch.cuda.synchronize()
+                            torch.cuda.empty_cache()
+                        if was_training:
+                            self.pipeline.train()
+                            time.sleep(2)
+                    # Match the source: global numbering continues, but the reset step does no training/eval/save.
+                    continue
                 with self.train_lock:
                     with TimeWriter(writer, EventName.ITER_TRAIN_TIME, step=step) as train_t:
                         self.pipeline.train()
@@ -364,6 +451,12 @@ class Trainer:
 
                 if step_check(step, self.config.steps_per_save):
                     self.save_checkpoint(step)
+
+                if step % 100 == 0:
+                    for i in range(len(camera_xyz)):
+                        writer.put_xyz_trajectory_plots(
+                            name=f"Camera Position {i}", gt_name=f"train/xyz_gt {i}", step=step
+                        )
 
                 writer.write_out_storage()
         
